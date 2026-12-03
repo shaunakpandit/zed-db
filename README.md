@@ -23,17 +23,15 @@ Zed ──LSP──▶ zsql-lsp ──LSP──▶ sqls ──database/sql──
 
 ## Install
 
-1. Install the proxy, and put it on your `PATH`:
+1. In Zed, install the **SQL** extension. It provides the SQL language that this extension attaches to.
+2. Install this extension: run `zed: install dev extension` and select this directory. Zed builds it with Rust, so install Rust through [rustup](https://rustup.rs) first.
+3. Add your connections (below), then open a `.sql` file.
 
-   ```sh
-   go install github.com/shaunakpandit/zed-db/zsql-lsp@latest
-   ```
+On first start, the extension downloads `zsql-lsp` and `sqls` for your platform from this repository's latest release. If either is already on your `PATH`, it uses that instead.
 
-2. Install sqls, or let the extension download it from GitHub releases. On NixOS, install `pkgs.sqls`: NixOS can't run the generic binary from the release.
+## Release
 
-3. In Zed, install the **SQL** extension. It provides the SQL language that this extension attaches to.
-
-4. Install this extension: run `zed: install dev extension` and select this directory. Building it requires `rustup`.
+Push a tag such as `v0.1.0`. `.github/workflows/release.yml` builds `zsql-lsp` and `sqls` for Linux (amd64, arm64), macOS (arm64, amd64) and Windows (amd64), and attaches them to a GitHub release. The Linux builds are static, so they also run on NixOS. sqls is built from source because its upstream macOS release is Intel-only.
 
 ## Configure connections
 
