@@ -17,8 +17,13 @@ func main() {
 	sqlsPath := flag.String("sqls", "sqls", "path to the sqls binary")
 	flag.Parse()
 
-	dir, err := os.MkdirTemp("", "zsql-")
+	// A stable per-user path keeps an open results tab valid across server restarts.
+	cache, err := os.UserCacheDir()
 	if err != nil {
+		fatal(err)
+	}
+	dir := filepath.Join(cache, "zsql")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		fatal(err)
 	}
 
@@ -43,9 +48,7 @@ func main() {
 	}()
 	p.pumpServer(fromSqls)
 	io.Copy(io.Discard, fromSqls)
-	err = cmd.Wait()
-	os.RemoveAll(dir)
-	if err != nil {
+	if err := cmd.Wait(); err != nil {
 		fatal(err)
 	}
 }

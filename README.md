@@ -67,7 +67,7 @@ Open a `.sql` file and open the code actions menu (`ctrl-.`, or `g .` in vim nor
 | Use connection: *name* | Switches to that connection. Completion follows. |
 | Show tables / Show databases | Lists them for the active connection. |
 
-Results open in a `results.txt` buffer. Each run overwrites it, and the header shows the connection and the query. In vim, `ctrl-o` jumps back to your query.
+Results open in a `results.txt` buffer, kept in your user cache directory (`~/.cache/zsql` on Linux, `~/Library/Caches/zsql` on macOS). Each run overwrites it, and the header shows the connection and the query. In vim, `ctrl-o` jumps back to your query.
 
 After a statement containing `CREATE`, `ALTER`, `DROP` or `RENAME`, the proxy reconnects so completion sees the new schema.
 
