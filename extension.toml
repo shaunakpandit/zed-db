@@ -1,0 +1,11 @@
+id = "zsql"
+name = "zsql"
+description = "SQL client for SQLite and MySQL: schema-aware completion, saved connections, and query results in a buffer. Built on sqls."
+version = "0.1.0"
+schema_version = 1
+authors = ["shaunakpandit"]
+repository = "https://github.com/shaunakpandit/zed-db"
+
+[language_servers.zsql]
+name = "zsql"
+languages = ["SQL"]
