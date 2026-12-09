@@ -128,6 +128,22 @@ type proxy struct {
 	nextID  int
 	active  int    // 1-based index of the sqls connection in use
 	initID  string // id of Zed's initialize request
+
+	// config is Zed's last workspace/didChangeConfiguration params; passwords and databases
+	// come from zsql/session. sqls gets the config with both written into each connection
+	// string, because it uses a dataSourceName as is (switchDatabase doesn't apply to one).
+	config    json.RawMessage
+	passwords map[string]string
+	databases map[string]string
+}
+
+// session is the zsql/session notification from the Zed fork's Database panel
+// (github.com/shaunakpandit/zed): the connection and database it runs against, and that
+// connection's password from the system keychain, which settings don't hold.
+type session struct {
+	Connection string  `json:"connection"`
+	Database   string  `json:"database"`
+	Password   *string `json:"password"`
 }
 
 func newProxy(client, server io.Writer, resultsPath string) *proxy {
@@ -138,6 +154,8 @@ func newProxy(client, server io.Writer, resultsPath string) *proxy {
 		docs:        map[string]string{},
 		pending:     map[string]chan message{},
 		active:      1,
+		passwords:   map[string]string{},
+		databases:   map[string]string{},
 	}
 }
 
@@ -192,6 +210,19 @@ func (p *proxy) intercept(m message) bool {
 		p.mu.Unlock()
 	case "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose":
 		p.track(m.Method, m.Params)
+	case "workspace/didChangeConfiguration":
+		p.mu.Lock()
+		p.config = m.Params
+		m.Params = withSession(m.Params, p.passwords, p.databases)
+		p.mu.Unlock()
+		p.server.sendMessage(m)
+		return true
+	case "zsql/session":
+		var s session
+		if json.Unmarshal(m.Params, &s) == nil {
+			p.applySession(s)
+		}
+		return true
 	case "textDocument/codeAction":
 		go func() { res, err := p.codeActions(m.Params); p.reply(m.ID, res, err) }()
 		return true
@@ -208,6 +239,161 @@ func (p *proxy) intercept(m message) bool {
 		}
 	}
 	return false
+}
+
+// applySession points sqls at the panel's connection and database, so completion matches it.
+// It runs on the client pump, so Zed's next message waits for the switch; selections change
+// rarely.
+func (p *proxy) applySession(s session) {
+	p.mu.Lock()
+	if s.Password != nil {
+		p.passwords[s.Connection] = *s.Password
+	}
+	if s.Database == "" {
+		delete(p.databases, s.Connection)
+	} else {
+		p.databases[s.Connection] = s.Database
+	}
+	config := withSession(p.config, p.passwords, p.databases)
+	index := aliasIndex(p.config, s.Connection)
+	p.mu.Unlock()
+	if config != nil {
+		p.notify(p.server, "workspace/didChangeConfiguration", config)
+	}
+	// Switching reconnects, which picks up the rewritten connection string.
+	if _, err := p.sqls(cmdSwitch, []any{s.Connection}, nil); err != nil {
+		p.notify(p.client, "window/showMessage", map[string]any{"type": 1, "message": "zsql: " + err.Error()})
+		return
+	}
+	if index > 0 {
+		p.mu.Lock()
+		p.active = index
+		p.mu.Unlock()
+	}
+}
+
+// aliasIndex is the 1-based position of alias in the sqls config, or 0.
+func aliasIndex(config json.RawMessage, alias string) int {
+	var ps struct {
+		Settings struct {
+			Sqls struct {
+				Connections []struct{ Alias string } `json:"connections"`
+			} `json:"sqls"`
+		} `json:"settings"`
+	}
+	json.Unmarshal(config, &ps)
+	for i, c := range ps.Settings.Sqls.Connections {
+		if c.Alias == alias {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// withSession writes each known password and database into its connection's dataSourceName.
+func withSession(config json.RawMessage, passwords, databases map[string]string) json.RawMessage {
+	if config == nil || len(passwords)+len(databases) == 0 {
+		return config
+	}
+	var params map[string]any
+	if json.Unmarshal(config, &params) != nil {
+		return config
+	}
+	settings, _ := params["settings"].(map[string]any)
+	sqlsSettings, _ := settings["sqls"].(map[string]any)
+	connections, _ := sqlsSettings["connections"].([]any)
+	for _, entry := range connections {
+		c, _ := entry.(map[string]any)
+		alias, _ := c["alias"].(string)
+		dsn, _ := c["dataSourceName"].(string)
+		if dsn == "" {
+			continue
+		}
+		driver, _ := c["driver"].(string)
+		if password, ok := passwords[alias]; ok {
+			dsn = withPassword(driver, dsn, password)
+		}
+		if database, ok := databases[alias]; ok {
+			dsn = withDatabase(driver, dsn, database)
+		}
+		c["dataSourceName"] = dsn
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return config
+	}
+	return raw
+}
+
+// withPassword adds password to a connection string that has none, in the driver's format.
+func withPassword(driver, dsn, password string) string {
+	switch driver {
+	case "mysql", "mysql8", "mysql57", "mysql56":
+		// go-sql-driver: user[:password]@address/dbname, split at the last '/' then '@'.
+		slash := strings.LastIndex(dsn, "/")
+		if slash < 0 {
+			return dsn
+		}
+		at := strings.LastIndex(dsn[:slash], "@")
+		if at < 0 || strings.Contains(dsn[:at], ":") {
+			return dsn
+		}
+		return dsn[:at] + ":" + password + dsn[at:]
+	case "postgresql":
+		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+			u, err := url.Parse(dsn)
+			if err != nil || u.User == nil {
+				return dsn
+			}
+			if _, has := u.User.Password(); has {
+				return dsn
+			}
+			u.User = url.UserPassword(u.User.Username(), password)
+			return u.String()
+		}
+		for _, pair := range strings.Fields(dsn) {
+			if strings.HasPrefix(pair, "password=") {
+				return dsn
+			}
+		}
+		quoted := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(password)
+		return dsn + " password='" + quoted + "'"
+	}
+	return dsn
+}
+
+// withDatabase points a connection string at database, in the driver's format.
+func withDatabase(driver, dsn, database string) string {
+	switch driver {
+	case "mysql", "mysql8", "mysql57", "mysql56":
+		slash := strings.LastIndex(dsn, "/")
+		if slash < 0 {
+			return dsn
+		}
+		params := ""
+		if q := strings.Index(dsn[slash:], "?"); q >= 0 {
+			params = dsn[slash+q:]
+		}
+		return dsn[:slash+1] + database + params
+	case "postgresql":
+		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+			u, err := url.Parse(dsn)
+			if err != nil {
+				return dsn
+			}
+			u.Path = "/" + database
+			return u.String()
+		}
+		pairs := strings.Fields(dsn)
+		for i, pair := range pairs {
+			if strings.HasPrefix(pair, "dbname=") {
+				pairs[i] = "dbname=" + database
+				return strings.Join(pairs, " ")
+			}
+		}
+		return dsn + " dbname=" + database
+	}
+	return dsn
 }
 
 // advertiseCommands adds the commands the proxy handles to sqls' initialize
