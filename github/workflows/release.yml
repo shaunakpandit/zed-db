@@ -1,0 +1,100 @@
+# Builds zsql-lsp and sqls for each platform, named <binary>-<os>-<arch>[.exe], which the
+# extension downloads from the latest release, plus extension.wasm for installing through Nix.
+# Pull requests build and test only; pushing a v* tag publishes a release.
+name: release
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+
+env:
+  SQLS_VERSION: v0.2.48
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: go install github.com/sqls-server/sqls@${SQLS_VERSION}
+      - run: go vet ./... && go test ./...
+        working-directory: zsql-lsp
+
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, os: linux, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
+          - { runner: macos-latest, os: darwin, arch: arm64 }
+          - { runner: macos-latest, os: darwin, arch: amd64, cc: "clang -arch x86_64" }
+          - { runner: windows-latest, os: windows, arch: amd64, ext: .exe }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOOS: ${{ matrix.os }}
+      GOARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: zsql-lsp (pure Go, static)
+        working-directory: zsql-lsp
+        run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "../dist/zsql-lsp-${GOOS}-${GOARCH}${{ matrix.ext }}" .
+      - name: sqls (cgo for go-sqlite3)
+        run: |
+          git clone --quiet --depth 1 --branch "$SQLS_VERSION" https://github.com/sqls-server/sqls "$RUNNER_TEMP/sqls"
+          ldflags="-s -w"
+          tags=""
+          if [ "$GOOS" = linux ]; then
+            # Static, so the binary also runs on NixOS.
+            ldflags="$ldflags -linkmode external -extldflags -static"
+            tags="netgo,osusergo"
+          fi
+          if [ -n "${{ matrix.cc }}" ]; then export CC="${{ matrix.cc }}"; fi
+          out="$PWD/dist/sqls-${GOOS}-${GOARCH}${{ matrix.ext }}"
+          cd "$RUNNER_TEMP/sqls"
+          CGO_ENABLED=1 go build -trimpath -tags "$tags" -ldflags "$ldflags" -o "$out" .
+      - name: smoke test
+        if: matrix.cc == ''
+        run: |
+          { ./dist/zsql-lsp-${GOOS}-${GOARCH}${{ matrix.ext }} -h 2>&1 || true; } | grep -q -- -sqls
+          ./dist/sqls-${GOOS}-${GOARCH}${{ matrix.ext }} --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+
+  # Platform-independent; published so Nix can install the extension without a Rust wasm toolchain.
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-wasip2
+      - run: cargo build --release --target wasm32-wasip2
+      - run: mkdir dist && cp target/wasm32-wasip2/release/zsql.wasm dist/extension.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build, extension]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
