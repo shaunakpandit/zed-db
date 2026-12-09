@@ -202,3 +202,83 @@ func TestRangeTextUTF16(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestWithPassword(t *testing.T) {
+	for _, tc := range []struct{ driver, dsn, want string }{
+		{"mysql", "zsql@tcp(127.0.0.1:3306)/shop", "zsql:p@ss@tcp(127.0.0.1:3306)/shop"},
+		{"mysql8", "zsql:old@tcp(db)/shop", "zsql:old@tcp(db)/shop"},
+		{"mysql", "tcp(db)/shop", "tcp(db)/shop"},
+		{"postgresql", "host=db user=zsql dbname=shop sslmode=disable", `host=db user=zsql dbname=shop sslmode=disable password='p@ss'`},
+		{"postgresql", "host=db user=zsql password=old", "host=db user=zsql password=old"},
+		{"postgresql", "postgres://zsql@db:5432/shop", "postgres://zsql:p%40ss@db:5432/shop"},
+		{"sqlite3", "/tmp/a.db", "/tmp/a.db"},
+	} {
+		if got := withPassword(tc.driver, tc.dsn, "p@ss"); got != tc.want {
+			t.Errorf("withPassword(%s, %q) = %q, want %q", tc.driver, tc.dsn, got, tc.want)
+		}
+	}
+	if got := withPassword("postgresql", "host=db", `it's\`); got != `host=db password='it\'s\\'` {
+		t.Errorf("quoting: %q", got)
+	}
+}
+
+// The Database panel's zsql/session switches sqls' connection (completion and Show tables).
+func TestSessionSwitchesConnection(t *testing.T) {
+	sqlsPath, err := exec.LookPath("sqls")
+	if err != nil {
+		t.Skip("sqls not on PATH")
+	}
+	dir := t.TempDir()
+	sqls := exec.Command(sqlsPath)
+	toSqls, _ := sqls.StdinPipe()
+	fromSqls, _ := sqls.StdoutPipe()
+	if err := sqls.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sqls.Process.Kill(); sqls.Wait() })
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	results := filepath.Join(dir, "results.txt")
+	p := newProxy(outW, toSqls, results)
+	go p.pumpClient(inR)
+	go p.pumpServer(fromSqls)
+	c := &testClient{t: t, w: &conn{w: inW}, r: bufio.NewReader(outR)}
+
+	root := url.URL{Scheme: "file", Path: dir}
+	c.request("initialize", map[string]any{"processId": nil, "rootUri": root.String(), "capabilities": map[string]any{}})
+	c.notify("initialized", map[string]any{})
+	c.request("workspace/didChangeConfiguration", map[string]any{"settings": map[string]any{"sqls": map[string]any{
+		"connections": []map[string]any{
+			{"alias": "main", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "main.db")},
+			{"alias": "other", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "other.db")},
+		},
+	}}})
+	uri := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "q.sql")}).String()
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+		"uri": uri, "languageId": "sql", "version": 1, "text": "create table only_in_other (id integer);\n",
+	}})
+
+	showTables := func() string {
+		t.Helper()
+		tables, _ := find(c.codeActions(uri, at(0)), "Show tables")
+		c.run(tables)
+		b, _ := os.ReadFile(results)
+		return string(b)
+	}
+	password := "unused by sqlite"
+	c.notify("zsql/session", map[string]any{"connection": "other", "database": "", "password": password})
+	run, _ := find(c.codeActions(uri, at(0)), "Execute query")
+	c.run(run)
+	if out := showTables(); !strings.Contains(out, "only_in_other") || !strings.Contains(out, "other (sqlite3)") {
+		t.Fatalf("after zsql/session other:\n%s", out)
+	}
+	c.notify("zsql/session", map[string]any{"connection": "main", "database": ""})
+	if out := showTables(); strings.Contains(out, "only_in_other") || !strings.Contains(out, "main (sqlite3)") {
+		t.Fatalf("after zsql/session main:\n%s", out)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.passwords["other"] != password {
+		t.Fatalf("password not kept: %v", p.passwords)
+	}
+}
