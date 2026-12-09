@@ -1,7 +1,7 @@
 id = "zsql"
 name = "zsql"
-description = "SQL client for SQLite and MySQL: schema-aware completion, saved connections, and query results in a buffer. Built on sqls."
-version = "0.1.0"
+description = "SQL completion for SQLite, MySQL and PostgreSQL, built on sqls; follows the Database panel of the shaunakpandit/zed fork."
+version = "0.2.0"
 schema_version = 1
 authors = ["shaunakpandit"]
 repository = "https://github.com/shaunakpandit/zed-db"

@@ -45,7 +45,7 @@ func (c *testClient) request(method string, params any) json.RawMessage {
 			var ps struct{ Message string }
 			json.Unmarshal(m.Params, &ps)
 			c.messages = append(c.messages, ps.Message)
-		case m.Method != "" && m.ID != nil: // request to Zed: showDocument, configuration...
+		case m.Method != "" && m.ID != nil: // request to Zed: configuration...
 			c.w.sendMessage(message{ID: m.ID, Result: json.RawMessage(`null`)})
 		case m.Method == "" && string(m.ID) == string(id):
 			if m.Error != nil {
@@ -56,39 +56,13 @@ func (c *testClient) request(method string, params any) json.RawMessage {
 	}
 }
 
-func (c *testClient) codeActions(uri string, r lspRange, only ...string) []command {
-	c.t.Helper()
-	var cmds []command
-	params := map[string]any{"textDocument": map[string]any{"uri": uri}, "range": r, "context": map[string]any{"diagnostics": []any{}}}
-	if only != nil {
-		params["context"] = map[string]any{"diagnostics": []any{}, "only": only}
-	}
-	json.Unmarshal(c.request("textDocument/codeAction", params), &cmds)
-	return cmds
-}
-
-func (c *testClient) run(cmd command) {
-	c.t.Helper()
-	c.request("workspace/executeCommand", map[string]any{"command": cmd.Command, "arguments": cmd.Arguments})
-}
-
-func find(cmds []command, title string) (command, bool) {
-	for _, c := range cmds {
-		if c.Title == title {
-			return c, true
-		}
-	}
-	return command{}, false
-}
-
-func at(line int) lspRange { return lspRange{position{line, 0}, position{line, 0}} }
-
-func TestProxyAgainstSqls(t *testing.T) {
+// startProxy runs sqls behind a proxy and returns a client playing Zed, initialized in dir.
+func startProxy(t *testing.T, dir string) (*testClient, *proxy) {
+	t.Helper()
 	sqlsPath, err := exec.LookPath("sqls")
 	if err != nil {
 		t.Skip("sqls not on PATH")
 	}
-	dir := t.TempDir()
 	sqls := exec.Command(sqlsPath)
 	toSqls, _ := sqls.StdinPipe()
 	fromSqls, _ := sqls.StdoutPipe()
@@ -96,110 +70,92 @@ func TestProxyAgainstSqls(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sqls.Process.Kill(); sqls.Wait() })
-
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	results := filepath.Join(dir, "results.txt")
-	p := newProxy(outW, toSqls, results)
+	p := newProxy(outW, toSqls)
 	go p.pumpClient(inR)
 	go p.pumpServer(fromSqls)
 	c := &testClient{t: t, w: &conn{w: inW}, r: bufio.NewReader(outR)}
-
 	root := url.URL{Scheme: "file", Path: dir}
-	var init struct {
-		Capabilities struct {
-			ExecuteCommandProvider struct{ Commands []string }
-		}
-	}
-	json.Unmarshal(c.request("initialize", map[string]any{"processId": nil, "rootUri": root.String(), "capabilities": map[string]any{}}), &init)
-	// Zed drops code-action commands the server does not advertise.
-	if got := strings.Join(init.Capabilities.ExecuteCommandProvider.Commands, ","); got != "executeQuery,switchConnections,showTables,showDatabases" {
-		t.Fatalf("advertised commands = %q", got)
-	}
+	c.request("initialize", map[string]any{"processId": nil, "rootUri": root.String(), "capabilities": map[string]any{}})
 	c.notify("initialized", map[string]any{})
+	return c, p
+}
+
+func (c *testClient) open(uri, text string) {
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+		"uri": uri, "languageId": "sql", "version": 1, "text": text,
+	}})
+}
+
+func (c *testClient) complete(uri string, at position) string {
+	c.t.Helper()
+	return string(c.request("textDocument/completion", map[string]any{
+		"textDocument": map[string]any{"uri": uri}, "position": at,
+	}))
+}
+
+// The Database panel's zsql/session switches sqls' connection, so completion follows it.
+func TestSessionSwitchesConnection(t *testing.T) {
+	dir := t.TempDir()
+	c, p := startProxy(t, dir)
 	c.request("workspace/didChangeConfiguration", map[string]any{"settings": map[string]any{"sqls": map[string]any{
 		"connections": []map[string]any{
 			{"alias": "main", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "main.db")},
 			{"alias": "other", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "other.db")},
 		},
 	}}})
-
-	uri := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "q.sql")}).String()
-	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-		"uri": uri, "languageId": "sql", "version": 1,
-		"text": "create table users (id integer, email text);\n\ninsert into users values (1, 'a@x');\n\nselect *\nfrom users;\n",
-	}})
-	runBlock := func(line int) string {
+	setup := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "setup.sql")}).String()
+	query := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "query.sql")}).String()
+	createIn := func(connection, table string) {
 		t.Helper()
-		cmds := c.codeActions(uri, at(line))
-		if cmds[0].Title != "Execute query" {
-			t.Fatalf("first action = %q, want Execute query", cmds[0].Title)
-		}
-		c.run(cmds[0])
-		b, err := os.ReadFile(results)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
+		c.notify("zsql/session", map[string]any{"connection": connection, "database": ""})
+		c.open(setup, "create table "+table+" (id integer);")
+		// Commands Zed would send pass through to sqls unchanged.
+		c.request("workspace/executeCommand", map[string]any{"command": "executeQuery", "arguments": []any{setup}})
+		c.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": setup}})
 	}
+	createIn("main", "only_in_main")
+	createIn("other", "only_in_other")
 
-	runBlock(0)
-	runBlock(2)
-	out := runBlock(5) // cursor on the second line of a two-line query
-	if !strings.Contains(out, "a@x") || !strings.Contains(out, "main (sqlite3)") {
-		t.Fatalf("select results missing row or connection label:\n%s", out)
+	password := "unused by sqlite"
+	c.notify("zsql/session", map[string]any{"connection": "other", "database": "", "password": password})
+	c.open(query, "select * from ")
+	if got := c.complete(query, position{0, 14}); !strings.Contains(got, `"only_in_other"`) || strings.Contains(got, `"only_in_main"`) {
+		t.Fatalf("completion on other: %s", got)
 	}
-	if strings.Contains(out, "insert") || !strings.Contains(out, "-- select *\n-- from users;") {
-		t.Fatalf("ran more than the block under the cursor:\n%s", out)
+	c.notify("zsql/session", map[string]any{"connection": "main", "database": ""})
+	if got := c.complete(query, position{0, 14}); !strings.Contains(got, `"only_in_main"`) || strings.Contains(got, `"only_in_other"`) {
+		t.Fatalf("completion on main: %s", got)
 	}
-
-	// Completion sees the table created above (schema refreshed after DDL).
-	c.notify("textDocument/didChange", map[string]any{
-		"textDocument":   map[string]any{"uri": uri, "version": 2},
-		"contentChanges": []map[string]any{{"text": "select  from users"}},
-	})
-	completion := string(c.request("textDocument/completion", map[string]any{
-		"textDocument": map[string]any{"uri": uri}, "position": position{0, 7},
-	}))
-	if !strings.Contains(completion, `"email"`) {
-		t.Fatalf("completion lacks column email: %s", completion)
-	}
-
-	cmds := c.codeActions(uri, lspRange{position{0, 0}, position{0, 6}})
-	if cmds[0].Title != "Execute selection" {
-		t.Fatalf("selection action = %q", cmds[0].Title)
-	}
-	if _, ok := find(cmds, "Use connection: main (sqlite3)"); ok {
-		t.Fatal("offered to switch to the active connection")
-	}
-	other, ok := find(cmds, "Use connection: other (sqlite3)")
-	if !ok {
-		t.Fatalf("no switch action in %+v", cmds)
-	}
-	c.run(other)
-	if len(c.messages) == 0 || c.messages[len(c.messages)-1] != "zsql: using other (sqlite3)" {
-		t.Fatalf("messages after switch: %q", c.messages)
-	}
-	cmds = c.codeActions(uri, at(0))
-	if _, ok := find(cmds, "Use connection: main (sqlite3)"); !ok {
-		t.Fatal("cannot switch back to main")
-	}
-	tables, _ := find(cmds, "Show tables")
-	c.run(tables)
-	if b, _ := os.ReadFile(results); strings.Contains(string(b), "users") || !strings.Contains(string(b), "other (sqlite3)") {
-		t.Fatalf("show tables on other db:\n%s", b)
-	}
-
-	if cmds := c.codeActions(uri, at(0), "source.fixAll"); len(cmds) != 0 {
-		t.Fatalf("kind-filtered request offered %d actions", len(cmds))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.passwords["other"] != password {
+		t.Fatalf("password not kept: %v", p.passwords)
 	}
 }
 
-func TestRangeTextUTF16(t *testing.T) {
-	text := "select '😀', 1;\nselect 2;"
-	// '😀' is two UTF-16 units, so "1;" starts at character 13.
-	if got := rangeText(text, lspRange{position{0, 13}, position{1, 6}}); got != "1;\nselect" {
-		t.Fatalf("got %q", got)
+// Against a real MySQL that needs a password: ZSQL_TEST_MYSQL is an sqls connection string
+// without one, ZSQL_TEST_MYSQL_PASSWORD the password, and database "zsql_completion" (with a
+// table "zsql_only_here") must not be the string's own database.
+func TestSessionPasswordAndDatabaseOnMySQL(t *testing.T) {
+	dsn, password := os.Getenv("ZSQL_TEST_MYSQL"), os.Getenv("ZSQL_TEST_MYSQL_PASSWORD")
+	if dsn == "" || password == "" {
+		t.Skip("set ZSQL_TEST_MYSQL and ZSQL_TEST_MYSQL_PASSWORD")
+	}
+	dir := t.TempDir()
+	c, _ := startProxy(t, dir)
+	c.request("workspace/didChangeConfiguration", map[string]any{"settings": map[string]any{"sqls": map[string]any{
+		"connections": []map[string]any{
+			{"alias": "notes", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "notes.db")},
+			{"alias": "shop", "driver": "mysql", "dataSourceName": dsn},
+		},
+	}}})
+	uri := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "q.sql")}).String()
+	c.open(uri, "select * from ")
+	c.notify("zsql/session", map[string]any{"connection": "shop", "database": "zsql_completion", "password": password})
+	if got := c.complete(uri, position{0, 14}); !strings.Contains(got, `"zsql_only_here"`) {
+		t.Fatalf("completion lacks zsql_completion's table: %s", got)
 	}
 }
 
@@ -222,67 +178,6 @@ func TestWithPassword(t *testing.T) {
 	}
 }
 
-// The Database panel's zsql/session switches sqls' connection (completion and Show tables).
-func TestSessionSwitchesConnection(t *testing.T) {
-	sqlsPath, err := exec.LookPath("sqls")
-	if err != nil {
-		t.Skip("sqls not on PATH")
-	}
-	dir := t.TempDir()
-	sqls := exec.Command(sqlsPath)
-	toSqls, _ := sqls.StdinPipe()
-	fromSqls, _ := sqls.StdoutPipe()
-	if err := sqls.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sqls.Process.Kill(); sqls.Wait() })
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	results := filepath.Join(dir, "results.txt")
-	p := newProxy(outW, toSqls, results)
-	go p.pumpClient(inR)
-	go p.pumpServer(fromSqls)
-	c := &testClient{t: t, w: &conn{w: inW}, r: bufio.NewReader(outR)}
-
-	root := url.URL{Scheme: "file", Path: dir}
-	c.request("initialize", map[string]any{"processId": nil, "rootUri": root.String(), "capabilities": map[string]any{}})
-	c.notify("initialized", map[string]any{})
-	c.request("workspace/didChangeConfiguration", map[string]any{"settings": map[string]any{"sqls": map[string]any{
-		"connections": []map[string]any{
-			{"alias": "main", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "main.db")},
-			{"alias": "other", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "other.db")},
-		},
-	}}})
-	uri := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "q.sql")}).String()
-	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-		"uri": uri, "languageId": "sql", "version": 1, "text": "create table only_in_other (id integer);\n",
-	}})
-
-	showTables := func() string {
-		t.Helper()
-		tables, _ := find(c.codeActions(uri, at(0)), "Show tables")
-		c.run(tables)
-		b, _ := os.ReadFile(results)
-		return string(b)
-	}
-	password := "unused by sqlite"
-	c.notify("zsql/session", map[string]any{"connection": "other", "database": "", "password": password})
-	run, _ := find(c.codeActions(uri, at(0)), "Execute query")
-	c.run(run)
-	if out := showTables(); !strings.Contains(out, "only_in_other") || !strings.Contains(out, "other (sqlite3)") {
-		t.Fatalf("after zsql/session other:\n%s", out)
-	}
-	c.notify("zsql/session", map[string]any{"connection": "main", "database": ""})
-	if out := showTables(); strings.Contains(out, "only_in_other") || !strings.Contains(out, "main (sqlite3)") {
-		t.Fatalf("after zsql/session main:\n%s", out)
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.passwords["other"] != password {
-		t.Fatalf("password not kept: %v", p.passwords)
-	}
-}
-
 func TestWithDatabase(t *testing.T) {
 	for _, tc := range []struct{ driver, dsn, want string }{
 		{"mysql", "zsql@tcp(db:3306)/shop?parseTime=true", "zsql@tcp(db:3306)/warehouse?parseTime=true"},
@@ -294,50 +189,5 @@ func TestWithDatabase(t *testing.T) {
 		if got := withDatabase(tc.driver, tc.dsn, "warehouse"); got != tc.want {
 			t.Errorf("withDatabase(%s, %q) = %q, want %q", tc.driver, tc.dsn, got, tc.want)
 		}
-	}
-}
-
-// Against a real MySQL that needs a password: ZSQL_TEST_MYSQL is an sqls connection string
-// without one, ZSQL_TEST_MYSQL_PASSWORD the password, and database "zsql_completion" must not
-// be the string's own database.
-func TestSessionPasswordAndDatabaseOnMySQL(t *testing.T) {
-	dsn, password := os.Getenv("ZSQL_TEST_MYSQL"), os.Getenv("ZSQL_TEST_MYSQL_PASSWORD")
-	sqlsPath, err := exec.LookPath("sqls")
-	if dsn == "" || password == "" || err != nil {
-		t.Skip("set ZSQL_TEST_MYSQL and ZSQL_TEST_MYSQL_PASSWORD, with sqls on PATH")
-	}
-	dir := t.TempDir()
-	sqls := exec.Command(sqlsPath)
-	toSqls, _ := sqls.StdinPipe()
-	fromSqls, _ := sqls.StdoutPipe()
-	if err := sqls.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sqls.Process.Kill(); sqls.Wait() })
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	p := newProxy(outW, toSqls, filepath.Join(dir, "results.txt"))
-	go p.pumpClient(inR)
-	go p.pumpServer(fromSqls)
-	c := &testClient{t: t, w: &conn{w: inW}, r: bufio.NewReader(outR)}
-	root := url.URL{Scheme: "file", Path: dir}
-	c.request("initialize", map[string]any{"processId": nil, "rootUri": root.String(), "capabilities": map[string]any{}})
-	c.notify("initialized", map[string]any{})
-	c.request("workspace/didChangeConfiguration", map[string]any{"settings": map[string]any{"sqls": map[string]any{
-		"connections": []map[string]any{
-			{"alias": "notes", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "notes.db")},
-			{"alias": "shop", "driver": "mysql", "dataSourceName": dsn},
-		},
-	}}})
-	uri := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "q.sql")}).String()
-	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-		"uri": uri, "languageId": "sql", "version": 1, "text": "select * from ",
-	}})
-	c.notify("zsql/session", map[string]any{"connection": "shop", "database": "zsql_completion", "password": password})
-	completion := string(c.request("textDocument/completion", map[string]any{
-		"textDocument": map[string]any{"uri": uri}, "position": position{0, 14},
-	}))
-	if !strings.Contains(completion, `"zsql_only_here"`) {
-		t.Fatalf("completion lacks zsql_completion's table: %s", completion)
 	}
 }
