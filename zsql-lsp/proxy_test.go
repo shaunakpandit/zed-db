@@ -282,3 +282,62 @@ func TestSessionSwitchesConnection(t *testing.T) {
 		t.Fatalf("password not kept: %v", p.passwords)
 	}
 }
+
+func TestWithDatabase(t *testing.T) {
+	for _, tc := range []struct{ driver, dsn, want string }{
+		{"mysql", "zsql@tcp(db:3306)/shop?parseTime=true", "zsql@tcp(db:3306)/warehouse?parseTime=true"},
+		{"mysql", "zsql@tcp(db:3306)/", "zsql@tcp(db:3306)/warehouse"},
+		{"postgresql", "host=db dbname=shop sslmode=disable", "host=db dbname=warehouse sslmode=disable"},
+		{"postgresql", "host=db sslmode=disable", "host=db sslmode=disable dbname=warehouse"},
+		{"postgresql", "postgres://u@db/shop?sslmode=disable", "postgres://u@db/warehouse?sslmode=disable"},
+	} {
+		if got := withDatabase(tc.driver, tc.dsn, "warehouse"); got != tc.want {
+			t.Errorf("withDatabase(%s, %q) = %q, want %q", tc.driver, tc.dsn, got, tc.want)
+		}
+	}
+}
+
+// Against a real MySQL that needs a password: ZSQL_TEST_MYSQL is an sqls connection string
+// without one, ZSQL_TEST_MYSQL_PASSWORD the password, and database "zsql_completion" must not
+// be the string's own database.
+func TestSessionPasswordAndDatabaseOnMySQL(t *testing.T) {
+	dsn, password := os.Getenv("ZSQL_TEST_MYSQL"), os.Getenv("ZSQL_TEST_MYSQL_PASSWORD")
+	sqlsPath, err := exec.LookPath("sqls")
+	if dsn == "" || password == "" || err != nil {
+		t.Skip("set ZSQL_TEST_MYSQL and ZSQL_TEST_MYSQL_PASSWORD, with sqls on PATH")
+	}
+	dir := t.TempDir()
+	sqls := exec.Command(sqlsPath)
+	toSqls, _ := sqls.StdinPipe()
+	fromSqls, _ := sqls.StdoutPipe()
+	if err := sqls.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sqls.Process.Kill(); sqls.Wait() })
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	p := newProxy(outW, toSqls, filepath.Join(dir, "results.txt"))
+	go p.pumpClient(inR)
+	go p.pumpServer(fromSqls)
+	c := &testClient{t: t, w: &conn{w: inW}, r: bufio.NewReader(outR)}
+	root := url.URL{Scheme: "file", Path: dir}
+	c.request("initialize", map[string]any{"processId": nil, "rootUri": root.String(), "capabilities": map[string]any{}})
+	c.notify("initialized", map[string]any{})
+	c.request("workspace/didChangeConfiguration", map[string]any{"settings": map[string]any{"sqls": map[string]any{
+		"connections": []map[string]any{
+			{"alias": "notes", "driver": "sqlite3", "dataSourceName": filepath.Join(dir, "notes.db")},
+			{"alias": "shop", "driver": "mysql", "dataSourceName": dsn},
+		},
+	}}})
+	uri := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "q.sql")}).String()
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+		"uri": uri, "languageId": "sql", "version": 1, "text": "select * from ",
+	}})
+	c.notify("zsql/session", map[string]any{"connection": "shop", "database": "zsql_completion", "password": password})
+	completion := string(c.request("textDocument/completion", map[string]any{
+		"textDocument": map[string]any{"uri": uri}, "position": position{0, 14},
+	}))
+	if !strings.Contains(completion, `"zsql_only_here"`) {
+		t.Fatalf("completion lacks zsql_completion's table: %s", completion)
+	}
+}
